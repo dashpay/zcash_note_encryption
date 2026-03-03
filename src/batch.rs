@@ -56,14 +56,19 @@ where
 
     // Derive the shared secrets for all combinations of (ivk, output).
     // The scalar multiplications cannot benefit from batching.
-    let items = ephemeral_keys.iter().flat_map(|(epk, ephemeral_key)| {
-        ivks.iter().map(move |ivk| {
-            (
-                epk.as_ref().map(|epk| D::ka_agree_dec(ivk, epk)),
-                ephemeral_key,
-            )
-        })
-    });
+    let items = ephemeral_keys
+        .iter()
+        .zip(outputs.iter())
+        .flat_map(|((epk, ephemeral_key), (_, output))| {
+            let pq_ct = output.pq_ciphertext();
+            ivks.iter().map(move |ivk| {
+                (
+                    epk.as_ref()
+                        .map(|epk| D::ka_agree_dec_with_pq(ivk, epk, pq_ct)),
+                    ephemeral_key,
+                )
+            })
+        });
 
     // Run the batch-KDF to obtain the symmetric keys from the shared secrets.
     let keys = D::batch_kdf(items);

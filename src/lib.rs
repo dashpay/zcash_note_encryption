@@ -44,11 +44,11 @@ pub mod note_bytes;
 
 use note_bytes::NoteBytes;
 
-/// The size of [`OutPlaintextBytes`].
+/// The size of the classic [`OutPlaintextBytes`] (pk_d + esk).
 pub const OUT_PLAINTEXT_SIZE: usize = 32 + // pk_d
     32; // esk
 pub const AEAD_TAG_SIZE: usize = 16;
-/// The size of an encrypted outgoing plaintext.
+/// The size of the classic encrypted outgoing plaintext.
 pub const OUT_CIPHERTEXT_SIZE: usize = OUT_PLAINTEXT_SIZE + AEAD_TAG_SIZE;
 
 /// A symmetric key that can be used to recover a single Sapling or Orchard output.
@@ -112,6 +112,18 @@ impl ConstantTimeEq for EphemeralKeyBytes {
 /// Newtype representing the byte encoding of a outgoing plaintext.
 pub struct OutPlaintextBytes(pub [u8; OUT_PLAINTEXT_SIZE]);
 
+impl AsRef<[u8]> for OutPlaintextBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsMut<[u8]> for OutPlaintextBytes {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum NoteValidity {
     Valid,
@@ -142,6 +154,24 @@ pub trait Domain {
     type NoteCiphertextBytes: NoteBytes;
     type CompactNotePlaintextBytes: NoteBytes;
     type CompactNoteCiphertextBytes: NoteBytes;
+
+    /// The outgoing plaintext bytes type.
+    ///
+    /// Classic (ECDH-only): 64 bytes (pk_d || esk).
+    /// Hybrid (ECDH + ML-KEM): 96 bytes (pk_d || esk || ss_pq).
+    type OutPlaintextBytes: AsRef<[u8]> + AsMut<[u8]>;
+
+    /// The outgoing ciphertext bytes type.
+    ///
+    /// Classic: 80 bytes (out_plaintext + AEAD tag).
+    /// Hybrid: 112 bytes (out_plaintext + AEAD tag).
+    type OutCiphertextBytes: AsRef<[u8]> + AsMut<[u8]>;
+
+    /// Creates a zero-initialized outgoing plaintext buffer.
+    fn zero_out_plaintext_bytes() -> Self::OutPlaintextBytes;
+
+    /// Creates a zero-initialized outgoing ciphertext buffer.
+    fn zero_out_ciphertext_bytes() -> Self::OutCiphertextBytes;
 
     /// Derives the `EphemeralSecretKey` corresponding to this note.
     ///
@@ -176,6 +206,18 @@ pub trait Domain {
         epk: &Self::PreparedEphemeralPublicKey,
     ) -> Self::SharedSecret;
 
+    /// Derives the `SharedSecret` from the recipient's information during note trial
+    /// decryption, with access to the PQ ciphertext for hybrid KEM.
+    ///
+    /// The default implementation ignores the PQ ciphertext and calls `ka_agree_dec`.
+    fn ka_agree_dec_with_pq(
+        ivk: &Self::IncomingViewingKey,
+        epk: &Self::PreparedEphemeralPublicKey,
+        _pq_ct: Option<&[u8]>,
+    ) -> Self::SharedSecret {
+        Self::ka_agree_dec(ivk, epk)
+    }
+
     /// Derives the `SymmetricKey` used to encrypt the note plaintext.
     ///
     /// `secret` is the `SharedSecret` obtained from [`Self::ka_agree_enc`] or
@@ -205,7 +247,7 @@ pub trait Domain {
     fn outgoing_plaintext_bytes(
         note: &Self::Note,
         esk: &Self::EphemeralSecretKey,
-    ) -> OutPlaintextBytes;
+    ) -> Self::OutPlaintextBytes;
 
     /// Returns the byte encoding of the given `EphemeralPublicKey`.
     fn epk_bytes(epk: &Self::EphemeralPublicKey) -> EphemeralKeyBytes;
@@ -271,13 +313,27 @@ pub trait Domain {
     ///
     /// Returns `None` if `out_plaintext` does not contain a valid byte encoding of a
     /// `DiversifiedTransmissionKey`.
-    fn extract_pk_d(out_plaintext: &OutPlaintextBytes) -> Option<Self::DiversifiedTransmissionKey>;
+    fn extract_pk_d(
+        out_plaintext: &Self::OutPlaintextBytes,
+    ) -> Option<Self::DiversifiedTransmissionKey>;
+
+    /// Parses the `DiversifiedTransmissionKey` for output recovery, with access to the
+    /// PQ ciphertext from the output. This is needed for hybrid KEM domains where the
+    /// recovery path must carry `ct_pq` alongside `ss_pq` for the KDF.
+    ///
+    /// The default implementation ignores `pq_ciphertext` and delegates to `extract_pk_d`.
+    fn extract_pk_d_for_recovery(
+        out_plaintext: &Self::OutPlaintextBytes,
+        _pq_ciphertext: Option<&[u8]>,
+    ) -> Option<Self::DiversifiedTransmissionKey> {
+        Self::extract_pk_d(out_plaintext)
+    }
 
     /// Parses the `EphemeralSecretKey` field of the outgoing plaintext.
     ///
     /// Returns `None` if `out_plaintext` does not contain a valid byte encoding of an
     /// `EphemeralSecretKey`.
-    fn extract_esk(out_plaintext: &OutPlaintextBytes) -> Option<Self::EphemeralSecretKey>;
+    fn extract_esk(out_plaintext: &Self::OutPlaintextBytes) -> Option<Self::EphemeralSecretKey>;
 
     /// Parses the given note plaintext bytes.
     ///
@@ -372,6 +428,13 @@ pub trait ShieldedOutput<D: Domain> {
     /// Exposes the compact note ciphertext of the output.
     fn enc_ciphertext_compact(&self) -> D::CompactNoteCiphertextBytes;
 
+    /// Returns the PQ ciphertext if this output uses hybrid KEM.
+    ///
+    /// Returns `None` for classic (ECDH-only) outputs.
+    fn pq_ciphertext(&self) -> Option<&[u8]> {
+        None
+    }
+
     //// Splits the AEAD tag from the ciphertext.
     ///
     /// Returns `None` if the output is compact.
@@ -413,6 +476,10 @@ where
 
     fn enc_ciphertext_compact(&self) -> <D as Domain>::CompactNoteCiphertextBytes {
         (*self).enc_ciphertext_compact()
+    }
+
+    fn pq_ciphertext(&self) -> Option<&[u8]> {
+        (*self).pq_ciphertext()
     }
 }
 
@@ -498,7 +565,7 @@ impl<D: Domain> NoteEncryption<D> {
         cv: &D::ValueCommitment,
         cmstar: &D::ExtractedCommitment,
         rng: &mut R,
-    ) -> [u8; OUT_CIPHERTEXT_SIZE] {
+    ) -> D::OutCiphertextBytes {
         let (ock, input) = if let Some(ovk) = &self.ovk {
             let ock = D::derive_ock(ovk, cv, &cmstar.into(), &D::epk_bytes(&self.epk));
             let input = D::outgoing_plaintext_bytes(&self.note, &self.esk);
@@ -507,20 +574,30 @@ impl<D: Domain> NoteEncryption<D> {
         } else {
             // ovk = ⊥
             let mut ock = OutgoingCipherKey([0; 32]);
-            let mut input = [0u8; OUT_PLAINTEXT_SIZE];
+            let mut input = D::zero_out_plaintext_bytes();
 
             rng.fill_bytes(&mut ock.0);
-            rng.fill_bytes(&mut input);
+            rng.fill_bytes(input.as_mut());
 
-            (ock, OutPlaintextBytes(input))
+            (ock, input)
         };
 
-        let mut output = [0u8; OUT_CIPHERTEXT_SIZE];
-        output[..OUT_PLAINTEXT_SIZE].copy_from_slice(&input.0);
+        let plaintext_size = input.as_ref().len();
+        let mut output = D::zero_out_ciphertext_bytes();
+        assert_eq!(
+            output.as_ref().len(),
+            plaintext_size + AEAD_TAG_SIZE,
+            "OutCiphertextBytes length must equal OutPlaintextBytes length + AEAD_TAG_SIZE"
+        );
+        output.as_mut()[..plaintext_size].copy_from_slice(input.as_ref());
         let tag = ChaCha20Poly1305::new(ock.as_ref().into())
-            .encrypt_in_place_detached([0u8; 12][..].into(), &[], &mut output[..OUT_PLAINTEXT_SIZE])
+            .encrypt_in_place_detached(
+                [0u8; 12][..].into(),
+                &[],
+                &mut output.as_mut()[..plaintext_size],
+            )
             .unwrap();
-        output[OUT_PLAINTEXT_SIZE..].copy_from_slice(&tag);
+        output.as_mut()[plaintext_size..].copy_from_slice(&tag);
 
         output
     }
@@ -542,7 +619,7 @@ pub fn try_note_decryption<D: Domain, Output: ShieldedOutput<D>>(
     let ephemeral_key = output.ephemeral_key();
 
     let epk = D::prepare_epk(D::epk(&ephemeral_key)?);
-    let shared_secret = D::ka_agree_dec(ivk, &epk);
+    let shared_secret = D::ka_agree_dec_with_pq(ivk, &epk, output.pq_ciphertext());
     let key = D::kdf(shared_secret, &ephemeral_key);
 
     try_note_decryption_inner(domain, ivk, &ephemeral_key, output, &key)
@@ -633,7 +710,7 @@ pub fn try_compact_note_decryption<D: Domain, Output: ShieldedOutput<D>>(
     let ephemeral_key = output.ephemeral_key();
 
     let epk = D::prepare_epk(D::epk(&ephemeral_key)?);
-    let shared_secret = D::ka_agree_dec(ivk, &epk);
+    let shared_secret = D::ka_agree_dec_with_pq(ivk, &epk, output.pq_ciphertext());
     let key = D::kdf(shared_secret, &ephemeral_key);
 
     try_compact_note_decryption_inner(domain, ivk, &ephemeral_key, output, &key)
@@ -677,7 +754,7 @@ pub fn try_output_recovery_with_ovk<D: Domain, Output: ShieldedOutput<D>>(
     ovk: &D::OutgoingViewingKey,
     output: &Output,
     cv: &D::ValueCommitment,
-    out_ciphertext: &[u8; OUT_CIPHERTEXT_SIZE],
+    out_ciphertext: &D::OutCiphertextBytes,
 ) -> Option<(D::Note, D::Recipient, D::Memo)> {
     let ock = D::derive_ock(ovk, cv, &output.cmstar_bytes(), &output.ephemeral_key());
     try_output_recovery_with_ock(domain, &ock, output, out_ciphertext)
@@ -696,21 +773,31 @@ pub fn try_output_recovery_with_ock<D: Domain, Output: ShieldedOutput<D>>(
     domain: &D,
     ock: &OutgoingCipherKey,
     output: &Output,
-    out_ciphertext: &[u8; OUT_CIPHERTEXT_SIZE],
+    out_ciphertext: &D::OutCiphertextBytes,
 ) -> Option<(D::Note, D::Recipient, D::Memo)> {
-    let mut op = OutPlaintextBytes([0; OUT_PLAINTEXT_SIZE]);
-    op.0.copy_from_slice(&out_ciphertext[..OUT_PLAINTEXT_SIZE]);
+    let out_bytes = out_ciphertext.as_ref();
+    let plaintext_size = out_bytes
+        .len()
+        .checked_sub(AEAD_TAG_SIZE)
+        .expect("OutCiphertextBytes must be at least AEAD_TAG_SIZE bytes");
+    let mut op = D::zero_out_plaintext_bytes();
+    assert_eq!(
+        op.as_ref().len(),
+        plaintext_size,
+        "OutPlaintextBytes length must match OutCiphertextBytes - AEAD_TAG_SIZE"
+    );
+    op.as_mut().copy_from_slice(&out_bytes[..plaintext_size]);
 
     ChaCha20Poly1305::new(ock.as_ref().into())
         .decrypt_in_place_detached(
             [0u8; 12][..].into(),
             &[],
-            &mut op.0,
-            out_ciphertext[OUT_PLAINTEXT_SIZE..].into(),
+            op.as_mut(),
+            out_bytes[plaintext_size..].into(),
         )
         .ok()?;
 
-    let pk_d = D::extract_pk_d(&op)?;
+    let pk_d = D::extract_pk_d_for_recovery(&op, output.pq_ciphertext())?;
     let esk = D::extract_esk(&op)?;
 
     try_output_recovery_with_pkd_esk(domain, pk_d, esk, output)
