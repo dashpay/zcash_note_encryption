@@ -61,10 +61,12 @@ where
         .zip(outputs.iter())
         .flat_map(|((epk, ephemeral_key), (_, output))| {
             let pq_ct = output.pq_ciphertext();
+            let diversifier_hint = output.diversifier_hint();
             ivks.iter().map(move |ivk| {
                 (
-                    epk.as_ref()
-                        .map(|epk| D::ka_agree_dec_with_pq(ivk, epk, pq_ct)),
+                    epk.as_ref().map(|epk| {
+                        D::ka_agree_dec_with_pq(ivk, epk, pq_ct, diversifier_hint, ephemeral_key)
+                    }),
                     ephemeral_key,
                 )
             })

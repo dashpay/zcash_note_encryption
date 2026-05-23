@@ -207,13 +207,15 @@ pub trait Domain {
     ) -> Self::SharedSecret;
 
     /// Derives the `SharedSecret` from the recipient's information during note trial
-    /// decryption, with access to the PQ ciphertext for hybrid KEM.
+    /// decryption, with access to the PQ ciphertext and diversifier hint for hybrid KEM.
     ///
-    /// The default implementation ignores the PQ ciphertext and calls `ka_agree_dec`.
+    /// The default implementation ignores the PQ inputs and calls `ka_agree_dec`.
     fn ka_agree_dec_with_pq(
         ivk: &Self::IncomingViewingKey,
         epk: &Self::PreparedEphemeralPublicKey,
         _pq_ct: Option<&[u8]>,
+        _diversifier_hint: Option<&[u8]>,
+        _ephemeral_key: &EphemeralKeyBytes,
     ) -> Self::SharedSecret {
         Self::ka_agree_dec(ivk, epk)
     }
@@ -435,6 +437,13 @@ pub trait ShieldedOutput<D: Domain> {
         None
     }
 
+    /// Returns the diversifier hint if this output uses per-diversifier hybrid KEM.
+    ///
+    /// Returns `None` for classic (ECDH-only) outputs.
+    fn diversifier_hint(&self) -> Option<&[u8]> {
+        None
+    }
+
     //// Splits the AEAD tag from the ciphertext.
     ///
     /// Returns `None` if the output is compact.
@@ -480,6 +489,10 @@ where
 
     fn pq_ciphertext(&self) -> Option<&[u8]> {
         (*self).pq_ciphertext()
+    }
+
+    fn diversifier_hint(&self) -> Option<&[u8]> {
+        (*self).diversifier_hint()
     }
 }
 
@@ -619,7 +632,13 @@ pub fn try_note_decryption<D: Domain, Output: ShieldedOutput<D>>(
     let ephemeral_key = output.ephemeral_key();
 
     let epk = D::prepare_epk(D::epk(&ephemeral_key)?);
-    let shared_secret = D::ka_agree_dec_with_pq(ivk, &epk, output.pq_ciphertext());
+    let shared_secret = D::ka_agree_dec_with_pq(
+        ivk,
+        &epk,
+        output.pq_ciphertext(),
+        output.diversifier_hint(),
+        &ephemeral_key,
+    );
     let key = D::kdf(shared_secret, &ephemeral_key);
 
     try_note_decryption_inner(domain, ivk, &ephemeral_key, output, &key)
@@ -710,7 +729,13 @@ pub fn try_compact_note_decryption<D: Domain, Output: ShieldedOutput<D>>(
     let ephemeral_key = output.ephemeral_key();
 
     let epk = D::prepare_epk(D::epk(&ephemeral_key)?);
-    let shared_secret = D::ka_agree_dec_with_pq(ivk, &epk, output.pq_ciphertext());
+    let shared_secret = D::ka_agree_dec_with_pq(
+        ivk,
+        &epk,
+        output.pq_ciphertext(),
+        output.diversifier_hint(),
+        &ephemeral_key,
+    );
     let key = D::kdf(shared_secret, &ephemeral_key);
 
     try_compact_note_decryption_inner(domain, ivk, &ephemeral_key, output, &key)
